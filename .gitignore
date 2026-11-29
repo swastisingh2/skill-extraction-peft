@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pyc
+checkpoints/
+logs/
+scratch_results/
+scratch_log.txt
+.DS_Store
+.env
