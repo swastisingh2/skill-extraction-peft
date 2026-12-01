@@ -1,8 +1,9 @@
-"""Summarize test metrics from the classifier-only and full fine-tuning grids.
+"""Summarize test metrics from the team's fine-tuning grids.
 
     python scripts/summarize_results.py                  # classifier-only
     python scripts/summarize_results.py --strategy full
     python scripts/summarize_results.py --strategy both
+    python scripts/summarize_results.py --strategy lora
 """
 import argparse
 import json
@@ -14,6 +15,7 @@ ROOT = Path(__file__).resolve().parent.parent
 TITLES = {
     "classifier_only": "Classifier-only results (frozen encoder, linear head)",
     "full": "Full fine-tuning results",
+    "lora": "LoRA results (rank 8, alpha 16, query and value)",
 }
 
 
@@ -24,11 +26,45 @@ def ms(xs, scale=100.0):
     return f"{st.mean(xs):.1f} ± {sd:.1f}"
 
 
-def summarize(strategy):
-    res = ROOT / "results" / strategy
+def lora_cohort(directory):
+    # Import only for LoRA, keeping existing workflows independent of its launcher.
+    if __package__:
+        from .run_lora import MODELS, Run, ablation_runs, grid_runs, winning_rate
+    else:
+        from run_lora import MODELS, Run, ablation_runs, grid_runs, winning_rate
+    rows, ablation_lines = [], []
+    for model in MODELS:
+        lr = winning_rate(directory, model)
+        rows.extend(run.read(directory) for run in grid_runs(model, lr))
+        baseline = Run(model, 0.1, 42, lr)
+        variants = [(baseline, directory)] + [(trial, directory / "ablation") for trial in ablation_runs(model, lr)]
+        for trial, folder in variants:
+            if (folder / (trial.name + ".json")).exists():
+                record = trial.read(folder)
+                score = f"{100 * record['val']['f1']:.1f}"
+            else:
+                score = "pending"
+            ablation_lines.append(f"| {model} | {lr:g} | {trial.rank} | {2 * trial.rank} "
+                                  f"| {', '.join(trial.targets)} | {score} |")
+    appendix = [
+        "", "## Validation-only rank and target comparison", "",
+        "Fixed 10% training subset and seed 42. The rank-8 query/value baseline reuses the grid's validation score. "
+        "These single-seed trials use each model's selected learning rate.", "",
+        "| Model | LR | Rank | Alpha | Modules | Dev F1 ×100 |", "|---|---|---|---|---|---|",
+        *ablation_lines,
+    ]
+    return rows, appendix
+
+
+def summarize(strategy, res=None):
+    res = res or ROOT / "results" / strategy
+    if strategy == "lora":
+        records, appendix = lora_cohort(res)
+    else:
+        records = (json.loads(path.read_text()) for path in sorted(res.glob("*.json")))
+        appendix = []
     runs = defaultdict(list)  # (model, fraction) -> [result, ...]
-    for path in sorted(res.glob("*.json")):  # top level only; lr_sweep/ is separate
-        r = json.loads(path.read_text())
+    for r in records:
         runs[(r["model"], r["fraction"])].append(r)
     if not runs:
         raise SystemExit(f"no results in {res}")
@@ -72,8 +108,10 @@ def summarize(strategy):
         f"Trainable parameters: {any_run['trainable_params']:,} of {any_run['total_params']:,} "
         f"({any_run['trainable_pct']:.3f}%). LR: "
         + ", ".join(f"{m}={runs[(m, fracs[0])][0]['lr']:g}" for m in ("bert", "jobbert") if (m, fracs[0]) in runs)
-        + f". GPU: {any_run['device']}.",
+        + (". Devices: " + ", ".join(sorted({r["device"] for rs in runs.values() for r in rs})) + "."
+           if strategy == "lora" else f". GPU: {any_run['device']}."),
     ]
+    lines.extend(appendix)
     out = res / "summary.md"
     out.write_text("\n".join(lines) + "\n")
     print("\n".join(lines))
@@ -82,10 +120,16 @@ def summarize(strategy):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--strategy", choices=[*TITLES, "both"], default="classifier_only")
-    strategy = parser.parse_args().strategy
-    strategies = TITLES if strategy == "both" else [strategy]
+    parser.add_argument("--results-dir", type=Path, help="directory containing results for the requested strategy")
+    args = parser.parse_args()
+    if args.strategy == "both" and args.results_dir:
+        parser.error("--results-dir requires a single strategy")
+    strategies = ("classifier_only", "full") if args.strategy == "both" else [args.strategy]
     for name in strategies:
-        summarize(name)
+        try:
+            summarize(name, args.results_dir)
+        except (OSError, ValueError) as exc:
+            parser.exit(1, f"{exc}\n")
 
 
 if __name__ == "__main__":

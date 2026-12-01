@@ -5,6 +5,7 @@ Shared by every fine-tuning strategy so all experiments see identical data.
 from __future__ import annotations
 
 import json
+import os
 from collections import defaultdict
 from pathlib import Path
 
@@ -87,7 +88,13 @@ def stratum_of(source: str, labels: list[str]) -> str:
 
 def load_skillspan() -> DatasetDict:
     """Load SkillSpan with merged string labels (`ner_tags`) and a `stratum` column."""
-    ds = load_dataset(DATASET_NAME)
+    directory = os.environ.get("SKILLSPAN_DATA_DIR")
+    if directory:
+        files = {split: str(Path(directory) / name) for split, name in
+                 (("train", "train.json"), ("validation", "dev.json"), ("test", "test.json"))}
+        ds = load_dataset("json", data_files=files)
+    else:
+        ds = load_dataset(DATASET_NAME)
 
     def _add(ex):
         labels, dropped = merge_tags(ex["tags_skill"], ex["tags_knowledge"])

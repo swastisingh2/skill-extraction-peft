@@ -3,7 +3,8 @@
     python train.py --model jobbert --strategy classifier_only --fraction 0.1 --seed 42
 
 Writes results/<run_name>.json with test/val span metrics, trainable params,
-train time and the per-epoch log. Checkpoints are deleted unless --keep_checkpoints.
+train time and the per-epoch log. Epoch checkpoints are deleted unless
+--keep_checkpoints. LoRA also retains the selected adapter and tokenizer.
 """
 import argparse
 import json
@@ -11,8 +12,11 @@ import shutil
 import sys
 import time
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import torch
+from peft import PeftModel, get_peft_model_state_dict, set_peft_model_state_dict
+from safetensors.torch import load_file
 from transformers import (
     AutoModelForTokenClassification,
     AutoTokenizer,
@@ -32,6 +36,21 @@ from skillx.strategies import DEFAULT_LR, STRATEGIES, apply_strategy, count_para
 
 class SkillSpanTrainer(Trainer):
     def _load_best_model(self):
+        if isinstance(self.model, PeftModel):
+            # An adapter contains LoRA matrices and the trained classifier only.
+            # Check against the full *adapter* schema before loading into the
+            # existing backbone; a missing head would silently change predictions.
+            adapter = load_file(str(Path(self.state.best_model_checkpoint) / "adapter_model.safetensors"))
+            expected = get_peft_model_state_dict(self.model, save_embedding_layers=False)
+            missing = sorted(expected.keys() - adapter.keys())
+            extra = sorted(adapter.keys() - expected.keys())
+            shape_errors = [key for key in expected.keys() & adapter.keys()
+                            if expected[key].shape != adapter[key].shape]
+            if missing or extra or shape_errors:
+                raise RuntimeError(f"Incomplete LoRA checkpoint: missing={missing}, "
+                                   f"unexpected={extra}, shape_mismatches={shape_errors}")
+            set_peft_model_state_dict(self.model, adapter)
+            return
         best, info = AutoModelForTokenClassification.from_pretrained(
             self.state.best_model_checkpoint, local_files_only=True, output_loading_info=True,
         )
@@ -57,23 +76,51 @@ def parse_args():
     ap.add_argument("--out_dir", default="results")
     ap.add_argument("--ckpt_dir", default="checkpoints", help="where per-epoch checkpoints go (use fast local disk)")
     ap.add_argument("--keep_checkpoints", action="store_true")
+    ap.add_argument("--dev_only", action="store_true", help="Do not tokenize or evaluate the test split")
+    ap.add_argument("--lora_rank", type=int, default=8)
+    ap.add_argument("--lora_alpha", type=int, help="LoRA scaling numerator (default: twice the rank)")
+    ap.add_argument("--lora_dropout", type=float, default=0.1)
+    ap.add_argument("--lora_target_modules", nargs="+", default=["query", "value"],
+                    help="BERT linear module suffixes, e.g. query value")
     ap.add_argument("--cpu", action="store_true", help="force CPU (torch MPS breaks on macOS < 14.4)")
-    return ap.parse_args()
+    args = ap.parse_args()
+    if args.strategy == "lora":
+        if args.lora_alpha is None:
+            args.lora_alpha = 2 * args.lora_rank
+        if min(args.lora_rank, args.lora_alpha) <= 0 or not 0 <= args.lora_dropout < 1:
+            ap.error("LoRA rank and alpha must be positive; dropout must be in [0, 1)")
+    return args
+
+
+def synchronize(device):
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    elif device.type == "mps":
+        torch.mps.synchronize()
 
 
 def main():
     args = parse_args()
     lr = args.lr if args.lr is not None else DEFAULT_LR[args.strategy]
-    run_name = args.run_name or f"{args.model}_{args.strategy}_frac{args.fraction}_seed{args.seed}_lr{lr:g}"
+    default_name = f"{args.model}_{args.strategy}_frac{args.fraction}_seed{args.seed}_lr{lr:g}"
+    if args.strategy == "lora":
+        default_name += (f"_r{args.lora_rank}_a{args.lora_alpha}_d{args.lora_dropout:g}_"
+                         + "-".join(args.lora_target_modules))
+    if args.dev_only:
+        default_name += "_dev"
+    run_name = args.run_name or default_name
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     ckpt_dir = Path(args.ckpt_dir) / run_name
+    epoch_dir = ckpt_dir / "epochs" if args.strategy == "lora" else ckpt_dir
     set_seed(args.seed)
 
     # ---- data ----
     ckpt = MODELS[args.model]
     tokenizer = AutoTokenizer.from_pretrained(ckpt)
     raw = load_skillspan()
+    if args.dev_only:
+        raw.pop("test", None)
     # The seed picks both the training subset (from data/subsets.json) and the
     # head's random init, so seeds 42/43/44 give 3 independent repeats per config.
     raw["train"] = raw["train"].select(load_subset_indices(args.fraction, args.seed))
@@ -85,7 +132,8 @@ def main():
     model = AutoModelForTokenClassification.from_pretrained(
         ckpt, num_labels=len(LABELS), id2label=ID2LABEL, label2id=LABEL2ID,
     )
-    model = apply_strategy(model, args.strategy)
+    lora_options = {key: value for key, value in vars(args).items() if key.startswith("lora_")}
+    model = apply_strategy(model, args.strategy, **lora_options)
     params = count_params(model)
     print(f"[{run_name}] train sents={len(data['train'])}  trainable={params['trainable_params']:,} "
           f"({params['trainable_pct']:.3f}%)", file=sys.stderr)
@@ -94,7 +142,7 @@ def main():
     # AdamW + linear decay with 10% warmup; evaluate on dev every epoch, keep the
     # epoch with the best dev span-F1, stop after `patience` epochs without gain.
     targs = TrainingArguments(
-        output_dir=str(ckpt_dir),
+        output_dir=str(epoch_dir),
         learning_rate=lr,
         per_device_train_batch_size=args.batch_size,
         per_device_eval_batch_size=64,
@@ -114,7 +162,7 @@ def main():
         seed=args.seed,
         report_to="none",
         use_cpu=args.cpu,
-        dataloader_pin_memory=torch.cuda.is_available(),
+        dataloader_pin_memory=torch.cuda.is_available() and not args.cpu,
     )
     trainer = SkillSpanTrainer(
         model=model,
@@ -126,9 +174,13 @@ def main():
         compute_metrics=build_compute_metrics(ID2LABEL),
         callbacks=[EarlyStoppingCallback(early_stopping_patience=args.patience)],
     )
-    t0 = time.time()
+    synchronize(trainer.args.device)
+    t0 = time.perf_counter()
     train_out = trainer.train()
-    train_time = time.time() - t0
+    synchronize(trainer.args.device)
+    train_time = time.perf_counter() - t0
+    if args.strategy == "lora":
+        trainer.save_model(str(ckpt_dir / "best_adapter"))
 
     # ---- evaluation (best checkpoint by val F1) ----
     # Skipped LayerNorm weights were harmless with a frozen encoder. Full FT updates
@@ -136,7 +188,7 @@ def main():
     # The "early stopping ... did not find eval_f1" warnings come from these two calls
     # (val_/test_ prefixes) after training and are harmless.
     val = trainer.evaluate(data["validation"], metric_key_prefix="val")
-    test = trainer.evaluate(data["test"], metric_key_prefix="test")
+    test = None if args.dev_only else trainer.evaluate(data["test"], metric_key_prefix="test")
 
     result = {
         "run_name": run_name,
@@ -153,18 +205,24 @@ def main():
         "device": torch.cuda.get_device_name(0) if trainer.args.device.type == "cuda" else str(trainer.args.device),
         **params,
         "val": {k.removeprefix("val_"): v for k, v in val.items()},
-        "test": {k.removeprefix("test_"): v for k, v in test.items()},
+        "test": {k.removeprefix("test_"): v for k, v in test.items()} if test else None,
         # no filesystem paths in results (they get committed and shared)
-        "args": {k: v for k, v in vars(args).items() if k not in ("ckpt_dir", "out_dir")},
+        "args": {k: v for k, v in vars(args).items() if k not in ("ckpt_dir", "out_dir")
+                 and (args.strategy == "lora" or k not in lora_options)},
         "log_history": trainer.state.log_history,
     }
-    with open(out_dir / f"{run_name}.json", "w") as fh:
-        json.dump(result, fh, indent=2)
-    print(f"[{run_name}] test F1={test['test_f1']:.4f}  P={test['test_precision']:.4f}  "
-          f"R={test['test_recall']:.4f}  time={train_time:.0f}s", file=sys.stderr)
+    if trainer.is_world_process_zero():
+        with TemporaryDirectory(dir=out_dir) as tmp:
+            staged = Path(tmp) / "result.json"
+            staged.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+            staged.replace(out_dir / f"{run_name}.json")
+        scores, prefix = (test, "test") if test else (val, "val")
+        print(f"[{run_name}] {prefix} F1={scores[f'{prefix}_f1']:.4f}  "
+              f"P={scores[f'{prefix}_precision']:.4f}  R={scores[f'{prefix}_recall']:.4f}  "
+              f"time={train_time:.0f}s", file=sys.stderr)
 
-    if not args.keep_checkpoints:
-        shutil.rmtree(ckpt_dir, ignore_errors=True)
+        if not args.keep_checkpoints:
+            shutil.rmtree(epoch_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

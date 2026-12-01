@@ -1,7 +1,7 @@
 # Skill extraction on SkillSpan
 
 BERT (`bert-base-cased`) and JobBERT (`jjzha/jobbert-base-cased`) share a token-classification
-pipeline at 10/25/50/100% of the training data. The implemented strategies are classifier-only and full fine-tuning.
+pipeline at 10/25/50/100% of the training data. The implemented strategies are classifier-only, full fine-tuning, and LoRA.
 
 ## Setup
 
@@ -22,6 +22,8 @@ source .venv/bin/activate
 | `scripts/make_subsets.py` | Regenerate `data/subsets.json` and print data stats |
 | `scripts/run_classifier_only.sh` | LR sweep + full grid |
 | `scripts/run_full.sh` | Full fine-tuning LR sweep and grid |
+| `scripts/run_lora.py` | LoRA learning-rate selection, formal grid, and rank/module ablations |
+| `scripts/slurm_lora.sh` | Run one LoRA configuration per GPU with Slurm arrays |
 
 ## Run
 
@@ -48,7 +50,22 @@ with `--strategy full` or `--strategy classifier_only`.
 
 Each run writes a JSON file with val/test span P/R/F1 (overall, Skill, Knowledge), trainable/total
 params, train time, GPU, args and the per-epoch log.
-Generate both results tables with `python scripts/summarize_results.py --strategy both`.
+Generate the two baseline tables with `python scripts/summarize_results.py --strategy both`.
+
+### LoRA
+
+LoRA uses the same five-label task, validation set, fixed training subsets and span scorer as the two baselines. It trains low-rank updates to the attention query and value projections in all 12 encoder layers together with the five-class token head. The main configuration uses rank 8, alpha 16 and dropout 0.1. This updates 298,757 parameters. For each backbone, choose among learning rates 0.0001, 0.0003 and 0.001 using the highest overall validation F1 on the full training set with seed 42. Ties select the smaller rate. The 24 formal runs use the selected rate for that backbone and select the checkpoint by validation F1 before scoring the test split.
+
+The ablations change rank to 4 with alpha 8, or restrict rank 8 to the value projection. Each has 151,301 trainable parameters. Compare them with the main configuration on validation at 10% training data and seed 42. Run the full protocol from the checkout with the following commands.
+
+```bash
+python scripts/run_lora.py all
+python scripts/summarize_results.py --strategy lora
+```
+
+The stages `sweep`, `grid` and `ablation` can also run separately. On Slurm their respective array indices are 0–5, 0–23 and 0–1. Submit from the checkout on a GPU partition with one GPU per task. A grid task needs the three sweep JSONs for its backbone. An ablation task needs that backbone's seed-42, 10% grid JSON. The launcher checks existing JSONs before reusing them. A `--dev_only` run writes validation metrics with a null test field. With a local copy of the official release, set `SKILLSPAN_DATA_DIR` to the directory containing `train.json`, `dev.json`, and `test.json`. Otherwise the original Hugging Face loader is used.
+
+Each LoRA run retains the validation-selected adapter and tokenizer in `checkpoints/<run_name>/best_adapter/`. The JSON records overall and per-type scores, settings and wall time for the call to `Trainer.train()`, including per-epoch evaluation and checkpointing.
 
 ## Classifier-only results
 
