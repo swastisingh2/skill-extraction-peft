@@ -20,8 +20,13 @@ def classifier_only(model, **_):
     return model
 
 
-STRATEGIES = {"classifier_only": classifier_only}
-DEFAULT_LR = {"classifier_only": 1e-3}
+def full(model, **_):
+    """Update the embeddings, all encoder layers and the classification head."""
+    return model.requires_grad_(True)
+
+
+STRATEGIES = {"classifier_only": classifier_only, "full": full}
+DEFAULT_LR = {"classifier_only": 1e-3, "full": 1e-3}
 
 
 def apply_strategy(model, name: str, **kwargs):

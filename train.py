@@ -30,6 +30,16 @@ from skillx.metrics import build_compute_metrics
 from skillx.strategies import DEFAULT_LR, STRATEGIES, apply_strategy, count_params
 
 
+class SkillSpanTrainer(Trainer):
+    def _load_best_model(self):
+        best, info = AutoModelForTokenClassification.from_pretrained(
+            self.state.best_model_checkpoint, local_files_only=True, output_loading_info=True,
+        )
+        if any(info.values()):
+            raise RuntimeError(f"Incomplete token-classification checkpoint: {info}")
+        self.model.load_state_dict(best.state_dict(), strict=True)
+
+
 def parse_args():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", choices=list(MODELS), required=True)
@@ -106,7 +116,7 @@ def main():
         use_cpu=args.cpu,
         dataloader_pin_memory=torch.cuda.is_available(),
     )
-    trainer = Trainer(
+    trainer = SkillSpanTrainer(
         model=model,
         args=targs,
         train_dataset=data["train"],
@@ -121,10 +131,10 @@ def main():
     train_time = time.time() - t0
 
     # ---- evaluation (best checkpoint by val F1) ----
-    # Note: on reload, transformers 5.x warns about "unexpected keys ...LayerNorm.gamma/beta"
-    # and skips them. Harmless here: the encoder (incl. LayerNorms) is frozen, so they
-    # are unchanged from pretraining anyway. The "early stopping ... did not find eval_f1"
-    # warnings come from these two calls (val_/test_ prefixes) and are also harmless.
+    # Skipped LayerNorm weights were harmless with a frozen encoder. Full FT updates
+    # them, so SkillSpanTrainer restores BERT's legacy gamma/beta keys as well.
+    # The "early stopping ... did not find eval_f1" warnings come from these two calls
+    # (val_/test_ prefixes) after training and are harmless.
     val = trainer.evaluate(data["validation"], metric_key_prefix="val")
     test = trainer.evaluate(data["test"], metric_key_prefix="test")
 
