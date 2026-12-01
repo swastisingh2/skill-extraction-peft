@@ -48,6 +48,7 @@ with `--strategy full` or `--strategy classifier_only`.
 
 Each run writes a JSON file with val/test span P/R/F1 (overall, Skill, Knowledge), trainable/total
 params, train time, GPU, args and the per-epoch log.
+Generate both results tables with `python scripts/summarize_results.py --strategy both`.
 
 ## Classifier-only results
 
@@ -71,8 +72,9 @@ BERT 1e-2, JobBERT 3e-3 (`results/classifier_only/lr_sweep/`).
 - Caveats: LR was tuned on one seed at 100% data. BERT's best LR is above the proposal's 1e-3 and
   only narrowly beat 3e-3 on dev (26.2 vs 25.9).
 
-Full table (P/R, per-type F1, epochs, time): `results/classifier_only/summary.md`.
-Regenerate it with `python scripts/summarize_classifier_only.py`.
+[Full results table](results/classifier_only/summary.md) · [Per-run results](results/classifier_only/)
+
+Regenerate the table with `python scripts/summarize_results.py --strategy classifier_only`.
 
 ## Full fine-tuning results
 
@@ -87,9 +89,12 @@ were `1e-5` for BERT and `1e-4` for JobBERT. [Sweep results](results/full/lr_swe
 | 50% (2,400) | 50.6 ± 0.3 | 55.1 ± 1.9 | +4.5 |
 | 100% (4,800) | 53.8 ± 0.4 | 58.0 ± 0.5 | +4.2 |
 
-JobBERT's lead narrowed from 8.3 F1 points at 10% of the training data to 4.2 at 100%.
-With half the training data, JobBERT scored 55.1, above BERT's 53.8 with the full set.
-[Per-run results](results/full/)
+- JobBERT's lead narrowed from 8.3 F1 points at 10% of the training data to 4.2 at 100%.
+- With half the training data, JobBERT scored 55.1, above BERT's 53.8 with the full set.
+
+[Full results table](results/full/summary.md) · [Per-run results](results/full/)
+
+Regenerate the table with `python scripts/summarize_results.py --strategy full`.
 
 ## Data decisions
 

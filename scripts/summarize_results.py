@@ -1,15 +1,20 @@
-"""Aggregate classifier-only grid results into a Markdown table (mean ± std over seeds).
+"""Summarize test metrics from the classifier-only and full fine-tuning grids.
 
-    python scripts/summarize_classifier_only.py   # -> results/classifier_only/summary.md
+    python scripts/summarize_results.py                  # classifier-only
+    python scripts/summarize_results.py --strategy full
+    python scripts/summarize_results.py --strategy both
 """
-import glob
+import argparse
 import json
 import statistics as st
 from collections import defaultdict
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-RES = ROOT / "results" / "classifier_only"
+TITLES = {
+    "classifier_only": "Classifier-only results (frozen encoder, linear head)",
+    "full": "Full fine-tuning results",
+}
 
 
 def ms(xs, scale=100.0):
@@ -19,17 +24,18 @@ def ms(xs, scale=100.0):
     return f"{st.mean(xs):.1f} ± {sd:.1f}"
 
 
-def main():
+def summarize(strategy):
+    res = ROOT / "results" / strategy
     runs = defaultdict(list)  # (model, fraction) -> [result, ...]
-    for f in glob.glob(str(RES / "*.json")):  # top level only; lr_sweep/ is separate
-        r = json.load(open(f))
+    for path in sorted(res.glob("*.json")):  # top level only; lr_sweep/ is separate
+        r = json.loads(path.read_text())
         runs[(r["model"], r["fraction"])].append(r)
     if not runs:
-        raise SystemExit(f"no results in {RES}")
+        raise SystemExit(f"no results in {res}")
 
     fracs = sorted({f for _, f in runs})
     lines = [
-        "# Classifier-only results (frozen encoder, linear head)",
+        f"# {TITLES[strategy]}",
         "",
         "Test-set span-level scores ×100, mean ± std over seeds 42/43/44. LR picked per model on "
         "dev F1 (see `lr_sweep/`).",
@@ -68,9 +74,18 @@ def main():
         + ", ".join(f"{m}={runs[(m, fracs[0])][0]['lr']:g}" for m in ("bert", "jobbert") if (m, fracs[0]) in runs)
         + f". GPU: {any_run['device']}.",
     ]
-    out = RES / "summary.md"
+    out = res / "summary.md"
     out.write_text("\n".join(lines) + "\n")
     print("\n".join(lines))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--strategy", choices=[*TITLES, "both"], default="classifier_only")
+    strategy = parser.parse_args().strategy
+    strategies = TITLES if strategy == "both" else [strategy]
+    for name in strategies:
+        summarize(name)
 
 
 if __name__ == "__main__":
