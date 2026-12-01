@@ -9,7 +9,17 @@ PATIENCE=${PATIENCE:-3}
 
 run() {  # model lr fraction seed outdir
   local name="$1_full_frac$3_seed$4_lr$2"
-  if [[ -f "$5/$name.json" ]]; then echo "skip $name (done)"; return; fi
+  local result="$5/$name.json"
+  if [[ -f "$result" ]] && python -c '
+import json, sys
+with open(sys.argv[1]) as f:
+    run = json.load(f)
+    scores = [run[s][m] for s in ("val", "test") for m in ("precision", "recall", "f1")]
+    sys.exit(not all(isinstance(score, (int, float)) for score in scores))
+' "$result" 2>/dev/null; then
+    echo "skip $name (done)"
+    return
+  fi
   python train.py --model "$1" --strategy full --lr "$2" --fraction "$3" --seed "$4" \
     --epochs "$EPOCHS" --patience "$PATIENCE" --out_dir "$5" --run_name "$name" "${@:6}"
 }
@@ -17,7 +27,7 @@ run() {  # model lr fraction seed outdir
 case "$MODE" in
   sweep)
     for model in bert jobbert; do
-      for lr in 1e-3 3e-3 1e-2; do
+      for lr in 1e-3 3e-3 1e-2 1e-4 1e-5; do
         run "$model" "$lr" 1.0 42 results/full/lr_sweep "$@"
       done
     done ;;
