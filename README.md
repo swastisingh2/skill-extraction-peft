@@ -1,13 +1,13 @@
-# Skill Extraction: Data Pipeline + Classifier-Only Fine-Tuning
+# Skill extraction on SkillSpan
 
-BERT (`bert-base-cased`) vs JobBERT (`jjzha/jobbert-base-cased`) on SkillSpan with a frozen encoder
-(only the token-classification head is trained), at 10/25/50/100% of the training data.
+BERT (`bert-base-cased`) and JobBERT (`jjzha/jobbert-base-cased`) share a token-classification
+pipeline at 10/25/50/100% of the training data. The implemented strategies are classifier-only and full fine-tuning.
 
 ## Setup
 
 ```bash
-python -m venv .venv && source .venv/bin/activate   # Python 3.10–3.12 recommended
-pip install -r requirements.txt
+./setup.sh
+source .venv/bin/activate
 ```
 
 ## Files
@@ -16,24 +16,40 @@ pip install -r requirements.txt
 |---|---|
 | `skillx/data.py` | Load SkillSpan, merge labels, subword alignment, stratified subsets |
 | `data/subsets.json` | Fixed train subset indices (seeds 42/43/44 × 10/25/50/100%) |
-| `skillx/strategies.py` | Classifier-only freezing + trainable-parameter count |
+| `skillx/strategies.py` | Fine-tuning strategies and trainable-parameter counts |
 | `skillx/metrics.py` | Span-level P/R/F1 via seqeval (overall + per type) |
 | `train.py` | Train + evaluate one config, write `results/<run>.json` |
 | `scripts/make_subsets.py` | Regenerate `data/subsets.json` and print data stats |
 | `scripts/run_classifier_only.sh` | LR sweep + full grid |
+| `scripts/run_full.sh` | Full fine-tuning LR sweep and grid |
 
 ## Run
 
+Both strategies use the same workflow. Run the learning rate sweep on a GPU with 100% of
+the training data and seed 42. For each model, choose the rate with the highest `val.f1`
+in `results/<strategy>/lr_sweep/` and pass it to the grid. The commands below use the
+rates selected for the reported results.
+
 ```bash
-python train.py --model jobbert --strategy classifier_only --fraction 0.1 --seed 42
-scripts/run_classifier_only.sh sweep                               # pick LR on dev F1
-LR_BERT=... LR_JOBBERT=... scripts/run_classifier_only.sh grid     # 2 models x 4 fractions x 3 seeds
+# Classifier-only
+scripts/run_classifier_only.sh sweep
+LR_BERT=1e-2 LR_JOBBERT=3e-3 scripts/run_classifier_only.sh grid
+
+# Full fine-tuning
+scripts/run_full.sh sweep
+LR_BERT=1e-05 LR_JOBBERT=1e-04 scripts/run_full.sh grid
 ```
+
+Each grid runs 2 models × 4 training fractions × 3 seeds and saves results in
+`results/<strategy>/`. Both scripts default to 30 epochs with early stopping after
+3 epochs without an improvement in validation F1. To run a single configuration,
+use `python train.py --model jobbert --strategy full --fraction 0.1 --seed 42`
+with `--strategy full` or `--strategy classifier_only`.
 
 Each run writes a JSON file with val/test span P/R/F1 (overall, Skill, Knowledge), trainable/total
 params, train time, GPU, args and the per-epoch log.
 
-## Results
+## Classifier-only results
 
 Test-set span F1 ×100, mean ± std over seeds 42/43/44. Encoder frozen; only the linear head
 (3,845 params, 0.004% of the model) is trained. LR chosen per model on dev F1 at 100% data:
@@ -57,6 +73,23 @@ BERT 1e-2, JobBERT 3e-3 (`results/classifier_only/lr_sweep/`).
 
 Full table (P/R, per-type F1, epochs, time): `results/classifier_only/summary.md`.
 Regenerate it with `python scripts/summarize_classifier_only.py`.
+
+## Full fine-tuning results
+
+Test-set span F1 ×100, mean ± sample standard deviation over seeds 42, 43, and 44.
+Both models update all 107,723,525 parameters. The learning rates selected on dev F1
+were `1e-5` for BERT and `1e-4` for JobBERT. [Sweep results](results/full/lr_sweep/)
+
+| Train data | BERT | JobBERT | JobBERT − BERT |
+|---|---|---|---|
+| 10% (481 sents) | 36.4 ± 0.7 | 44.7 ± 1.0 | +8.3 |
+| 25% (1,201) | 43.5 ± 0.7 | 50.6 ± 1.4 | +7.1 |
+| 50% (2,400) | 50.6 ± 0.3 | 55.1 ± 1.9 | +4.5 |
+| 100% (4,800) | 53.8 ± 0.4 | 58.0 ± 0.5 | +4.2 |
+
+JobBERT's lead narrowed from 8.3 F1 points at 10% of the training data to 4.2 at 100%.
+With half the training data, JobBERT scored 55.1, above BERT's 53.8 with the full set.
+[Per-run results](results/full/)
 
 ## Data decisions
 
