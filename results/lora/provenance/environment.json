@@ -1,0 +1,49 @@
+{
+  "python": "3.12.12",
+  "packages": {
+    "torch": "2.8.0+cu126",
+    "transformers": "5.5.3",
+    "peft": "0.19.0",
+    "datasets": "4.8.4",
+    "accelerate": "1.13.0",
+    "seqeval": "1.2.2",
+    "numpy": "2.5.5",
+    "scikit-learn": "1.9.1",
+    "safetensors": "0.8.0"
+  },
+  "sha256": {
+    "release/test.json": "8438eda34939a5877b984ea5daf9e6ff39b2d5c7e3d73cca0499d3de3784d24a",
+    "release/train.json": "5e884c3426087d14fc437d328eb72132082edbfe1e776292ae0e6e9b36c1e1f6",
+    "release/dev.json": "3732937c6869fe191c749b4efe7ffd597ce84eea1192f09b7fe3bd1eb459e2b4",
+    "cache/hf/hub/models--jjzha--jobbert-base-cased/snapshots/eee1c8da6200fbaf2e2dcba53d54f6363f7a16dd/model.safetensors": "5ef5de0273d62eb4bc977e5a45a234f84e1c1ba16b8c33d073ae0e1cb620132f",
+    "cache/hf/hub/models--bert-base-cased/snapshots/cd5ef92a9fb2f889e972770a36d4ed042daf221e/model.safetensors": "1d8bdcee6021e2c25f0325e84889b61c2eb26b843eef5659c247af138d64f050",
+    "project/data/subsets.json": "ce5bf23c8c1ddd6338cfc5944dda0fd4977aee3f4d48c58ff4a17a015b5c964d"
+  },
+  "training_source_commit": "032001c8cfd386f23bbdc6ba382b67cf14bf2809",
+  "upstream_base": "aa45437ecfd158a5cd15b869f157198fed23f211",
+  "dataset": {
+    "repo": "jjzha/skillspan",
+    "revision": "33062e6bd0e03a5e01ae299ce0518f4613ef4298"
+  },
+  "model_sources": {
+    "bert": {
+      "repo": "google-bert/bert-base-cased",
+      "revision": "cd5ef92a9fb2f889e972770a36d4ed042daf221e",
+      "safetensors_sha256": "1d8bdcee6021e2c25f0325e84889b61c2eb26b843eef5659c247af138d64f050"
+    },
+    "jobbert": {
+      "repo": "jjzha/jobbert-base-cased",
+      "revision": "eee1c8da6200fbaf2e2dcba53d54f6363f7a16dd",
+      "safetensors_sha256": "5ef5de0273d62eb4bc977e5a45a234f84e1c1ba16b8c33d073ae0e1cb620132f"
+    }
+  },
+  "hardware": "NVIDIA Tesla V100-SXM2-32GB",
+  "scheduler": "Purdue CS Slurm, gorman-gpu",
+  "slurm_job_arrays": {
+    "integration": 7354,
+    "learning_rate": 7355,
+    "grid": 7356,
+    "ablation": 7357,
+    "verification": 7361
+  }
+}

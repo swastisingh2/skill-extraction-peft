@@ -27,7 +27,7 @@ source .venv/bin/activate
 
 ## Run
 
-Both strategies use the same workflow. Run the learning rate sweep on a GPU with 100% of
+The two baseline strategies use the same workflow. Run the learning rate sweep on a GPU with 100% of
 the training data and seed 42. For each model, choose the rate with the highest `val.f1`
 in `results/<strategy>/lr_sweep/` and pass it to the grid. The commands below use the
 rates selected for the reported results.
@@ -52,20 +52,24 @@ Each run writes a JSON file with val/test span P/R/F1 (overall, Skill, Knowledge
 params, train time, GPU, args and the per-epoch log.
 Generate the two baseline tables with `python scripts/summarize_results.py --strategy both`.
 
-### LoRA
+### Running LoRA
 
-LoRA uses the same five-label task, validation set, fixed training subsets and span scorer as the two baselines. It trains low-rank updates to the attention query and value projections in all 12 encoder layers together with the five-class token head. The main configuration uses rank 8, alpha 16 and dropout 0.1. This updates 298,757 parameters. For each backbone, choose among learning rates 0.0001, 0.0003 and 0.001 using the highest overall validation F1 on the full training set with seed 42. Ties select the smaller rate. The 24 formal runs use the selected rate for that backbone and select the checkpoint by validation F1 before scoring the test split.
-
-The ablations change rank to 4 with alpha 8, or restrict rank 8 to the value projection. Each has 151,301 trainable parameters. Compare them with the main configuration on validation at 10% training data and seed 42. Run the full protocol from the checkout with the following commands.
+The LoRA launcher runs the learning-rate sweep, the main grid and the rank/target ablations.
+It reuses completed runs by default. To train all 34 configurations in a fresh output directory:
 
 ```bash
-python scripts/run_lora.py all
-python scripts/summarize_results.py --strategy lora
+python scripts/run_lora.py all --results-dir scratch_results/lora
 ```
 
-The stages `sweep`, `grid` and `ablation` can also run separately. On Slurm their respective array indices are 0–5, 0–23 and 0–1. Submit from the checkout on a GPU partition with one GPU per task. A grid task needs the three sweep JSONs for its backbone. An ablation task needs that backbone's seed-42, 10% grid JSON. The launcher checks existing JSONs before reusing them. A `--dev_only` run writes validation metrics with a null test field. With a local copy of the official release, set `SKILLSPAN_DATA_DIR` to the directory containing `train.json`, `dev.json`, and `test.json`. Otherwise the original Hugging Face loader is used.
+The stages can also run separately as `sweep`, `grid` and `ablation`. On Slurm use
+`scripts/slurm_lora.sh` with array ranges 0–5, 0–23 and 0–1 respectively.
+Each trained run saves its validation-selected adapter and tokenizer in
+`checkpoints/<run_name>/best_adapter/`. Set `SKILLSPAN_DATA_DIR` to use a local copy of the
+official release containing `train.json`, `dev.json` and `test.json`.
 
-Each LoRA run retains the validation-selected adapter and tokenizer in `checkpoints/<run_name>/best_adapter/`. The JSON records overall and per-type scores, settings and wall time for the call to `Trainer.train()`, including per-epoch evaluation and checkpointing.
+The [run environment](results/lora/provenance/environment.json) records package versions,
+dataset and model revisions, and input checksums. To use the Purdue V100 build in a fresh
+checkout, run `UV_CONSTRAINT=results/lora/provenance/constraints.txt UV_TORCH_BACKEND=cu126 ./setup.sh`.
 
 ## Classifier-only results
 
@@ -112,6 +116,33 @@ were `1e-5` for BERT and `1e-4` for JobBERT. [Sweep results](results/full/lr_swe
 [Full results table](results/full/summary.md) · [Per-run results](results/full/)
 
 Regenerate the table with `python scripts/summarize_results.py --strategy full`.
+
+## LoRA results
+
+Test-set span F1 ×100, mean ± sample standard deviation over seeds 42, 43 and 44.
+Both models train rank-8 adapters on the query and value projections in all 12 layers
+and update the token classifier (298,757 trainable parameters, 0.277% of the model).
+Adapter alpha is 16 and dropout is 0.1. The full-data, seed-42 validation sweep
+selected learning rates of 3e-4 for BERT and 1e-3 for JobBERT. [Sweep results](results/lora/lr_sweep/)
+
+| Train data | BERT | JobBERT | JobBERT − BERT |
+|---|---|---|---|
+| 10% (481 sents) | 31.7 ± 2.2 | 43.0 ± 1.8 | +11.3 |
+| 25% (1,201) | 42.6 ± 1.3 | 51.1 ± 1.1 | +8.5 |
+| 50% (2,400) | 46.5 ± 0.5 | 50.5 ± 1.3 | +4.0 |
+| 100% (4,800) | 51.6 ± 0.9 | 57.6 ± 0.9 | +6.0 |
+
+- JobBERT had higher mean F1 at all four training fractions. Its largest gain was
+  11.3 points with 481 training sentences.
+- With all training data, JobBERT LoRA scored 57.6, compared with 58.0 for full
+  fine-tuning and 32.6 for classifier-only training. At 50%, full fine-tuning led LoRA by 4.5 points.
+- On the 10% subset with seed 42, rank-4 query/value and rank-8 value-only adapters
+  scored 42.9 and 43.7 development F1 for JobBERT, and 1.9 and 2.0 for BERT.
+  The main adapters scored 42.9 and 33.0 respectively on the same validation split.
+
+[Full results and ablation table](results/lora/summary.md) · [Per-run results](results/lora/)
+
+Regenerate the table with `python scripts/summarize_results.py --strategy lora`.
 
 ## Data decisions
 

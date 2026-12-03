@@ -1,0 +1,18 @@
+{
+  "checkpoint": "jjzha/jobbert-base-cased",
+  "device": "cuda",
+  "sentences": 3174,
+  "words": 40057,
+  "val": {
+    "precision": 0.5281777046482928,
+    "recall": 0.6076668244202555,
+    "f1": 0.5651408450704225,
+    "skill_precision": 0.5,
+    "skill_recall": 0.5560747663551402,
+    "skill_f1": 0.5265486725663717,
+    "knowledge_precision": 0.5551974214343272,
+    "knowledge_recall": 0.660594439117929,
+    "knowledge_f1": 0.6033274956217163
+  },
+  "verified_result": "results/lora/jobbert_lora_frac1.0_seed42_lr0.001_r8_query-value.json"
+}
