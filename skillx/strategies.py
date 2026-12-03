@@ -26,6 +26,18 @@ def full(model, **_):
     return model.requires_grad_(True)
 
 
+def partial(model, *, unfreeze_layers: int, **_):
+    """Freeze embeddings and the lower layers; train the top `unfreeze_layers` layers + head."""
+    layers = model.base_model.encoder.layer
+    if not 0 <= unfreeze_layers <= len(layers):
+        raise ValueError(f"unfreeze_layers must be in [0, {len(layers)}], got {unfreeze_layers}")
+    classifier_only(model)
+    if unfreeze_layers > 0:  # layers[-0:] would select every layer
+        for layer in layers[-unfreeze_layers:]:
+            layer.requires_grad_(True)
+    return model
+
+
 def lora(model, *, lora_rank=8, lora_alpha=None, lora_dropout=0.1,
          lora_target_modules=("query", "value")):
     """Learn low-rank updates and the five-label head; freeze the pretrained encoder."""
@@ -38,8 +50,8 @@ def lora(model, *, lora_rank=8, lora_alpha=None, lora_dropout=0.1,
     return get_peft_model(model, config)
 
 
-STRATEGIES = {"classifier_only": classifier_only, "full": full, "lora": lora}
-DEFAULT_LR = {"classifier_only": 1e-3, "full": 1e-3, "lora": 2e-4}
+STRATEGIES = {"classifier_only": classifier_only, "full": full, "partial": partial, "lora": lora}
+DEFAULT_LR = {"classifier_only": 1e-3, "full": 1e-3, "partial": 1e-4, "lora": 2e-4}
 
 
 def apply_strategy(model, name: str, **kwargs):

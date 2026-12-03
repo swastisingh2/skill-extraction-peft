@@ -3,7 +3,8 @@
     python train.py --model jobbert --strategy classifier_only --fraction 0.1 --seed 42
 
 Writes results/<run_name>.json with test/val span metrics, trainable params,
-train time and the per-epoch log. Epoch checkpoints are deleted unless
+train time and the per-epoch log. With --save_predictions, word-level test-set
+predictions also go to results/predictions/<run_name>.test.jsonl. Epoch checkpoints are deleted unless
 --keep_checkpoints. LoRA also retains the selected adapter and tokenizer.
 """
 import argparse
@@ -14,6 +15,7 @@ import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import numpy as np
 import torch
 from peft import PeftModel, get_peft_model_state_dict, set_peft_model_state_dict
 from safetensors.torch import load_file
@@ -30,7 +32,7 @@ from transformers import (
 from skillx.data import (
     ID2LABEL, LABEL2ID, LABELS, MODELS, load_skillspan, load_subset_indices, tokenize_splits,
 )
-from skillx.metrics import build_compute_metrics
+from skillx.metrics import build_compute_metrics, to_tag_sequences
 from skillx.strategies import DEFAULT_LR, STRATEGIES, apply_strategy, count_params
 
 
@@ -82,6 +84,10 @@ def parse_args():
     ap.add_argument("--lora_dropout", type=float, default=0.1)
     ap.add_argument("--lora_target_modules", nargs="+", default=["query", "value"],
                     help="BERT linear module suffixes, e.g. query value")
+    ap.add_argument("--unfreeze_layers", type=int, default=None,
+                    help="partial: number of top encoder layers to train (0 = classifier only)")
+    ap.add_argument("--save_predictions", action="store_true",
+                    help="write word-level test predictions to <out_dir>/predictions/<run>.test.jsonl")
     ap.add_argument("--cpu", action="store_true", help="force CPU (torch MPS breaks on macOS < 14.4)")
     args = ap.parse_args()
     if args.strategy == "lora":
@@ -89,6 +95,13 @@ def parse_args():
             args.lora_alpha = 2 * args.lora_rank
         if min(args.lora_rank, args.lora_alpha) <= 0 or not 0 <= args.lora_dropout < 1:
             ap.error("LoRA rank and alpha must be positive; dropout must be in [0, 1)")
+    if args.strategy == "partial":
+        if args.unfreeze_layers is None or args.unfreeze_layers < 0:
+            ap.error("--strategy partial needs --unfreeze_layers K with K >= 0")
+    elif args.unfreeze_layers is not None:
+        ap.error("--unfreeze_layers only applies to --strategy partial")
+    if args.save_predictions and args.dev_only:
+        ap.error("--save_predictions writes test predictions; it cannot be used with --dev_only")
     return args
 
 
@@ -106,6 +119,8 @@ def main():
     if args.strategy == "lora":
         default_name += (f"_r{args.lora_rank}_a{args.lora_alpha}_d{args.lora_dropout:g}_"
                          + "-".join(args.lora_target_modules))
+    if args.strategy == "partial":
+        default_name += f"_k{args.unfreeze_layers}"
     if args.dev_only:
         default_name += "_dev"
     run_name = args.run_name or default_name
@@ -133,7 +148,13 @@ def main():
         ckpt, num_labels=len(LABELS), id2label=ID2LABEL, label2id=LABEL2ID,
     )
     lora_options = {key: value for key, value in vars(args).items() if key.startswith("lora_")}
-    model = apply_strategy(model, args.strategy, **lora_options)
+    if args.strategy == "lora":
+        strategy_options = lora_options
+    elif args.strategy == "partial":
+        strategy_options = {"unfreeze_layers": args.unfreeze_layers}
+    else:
+        strategy_options = {}
+    model = apply_strategy(model, args.strategy, **strategy_options)
     params = count_params(model)
     print(f"[{run_name}] train sents={len(data['train'])}  trainable={params['trainable_params']:,} "
           f"({params['trainable_pct']:.3f}%)", file=sys.stderr)
@@ -188,7 +209,21 @@ def main():
     # The "early stopping ... did not find eval_f1" warnings come from these two calls
     # (val_/test_ prefixes) after training and are harmless.
     val = trainer.evaluate(data["validation"], metric_key_prefix="val")
-    test = None if args.dev_only else trainer.evaluate(data["test"], metric_key_prefix="test")
+    test, predictions = None, None
+    if args.save_predictions:
+        # predict() returns the same metrics as evaluate() plus the logits; log the
+        # metrics so log_history matches runs without --save_predictions.
+        out = trainer.predict(data["test"], metric_key_prefix="test")
+        trainer.log(out.metrics)
+        test = out.metrics
+        pred_tags, gold_tags = to_tag_sequences(np.argmax(out.predictions, axis=-1), out.label_ids, ID2LABEL)
+        predictions = []
+        for i, (row, pred, gold) in enumerate(zip(raw["test"], pred_tags, gold_tags)):
+            assert len(pred) == len(row["tokens"]), f"test sentence {i}: word/tag count mismatch"
+            predictions.append({"idx": i, "source": row.get("source"), "tokens": row["tokens"],
+                                "gold": gold, "pred": pred})
+    elif not args.dev_only:
+        test = trainer.evaluate(data["test"], metric_key_prefix="test")
 
     result = {
         "run_name": run_name,
@@ -198,6 +233,7 @@ def main():
         "fraction": args.fraction,
         "seed": args.seed,
         "lr": lr,
+        **({"unfreeze_layers": args.unfreeze_layers} if args.strategy == "partial" else {}),
         "train_sentences": len(data["train"]),
         "epochs_run": train_out.metrics.get("epoch"),
         "best_step": trainer.state.best_global_step,
@@ -208,7 +244,9 @@ def main():
         "test": {k.removeprefix("test_"): v for k, v in test.items()} if test else None,
         # no filesystem paths in results (they get committed and shared)
         "args": {k: v for k, v in vars(args).items() if k not in ("ckpt_dir", "out_dir")
-                 and (args.strategy == "lora" or k not in lora_options)},
+                 and (args.strategy == "lora" or k not in lora_options)
+                 and (args.strategy == "partial" or k != "unfreeze_layers")
+                 and (args.save_predictions or k != "save_predictions")},
         "log_history": trainer.state.log_history,
     }
     if trainer.is_world_process_zero():
@@ -216,6 +254,15 @@ def main():
             staged = Path(tmp) / "result.json"
             staged.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
             staged.replace(out_dir / f"{run_name}.json")
+        if predictions is not None:
+            pred_dir = out_dir / "predictions"
+            pred_dir.mkdir(exist_ok=True)
+            with TemporaryDirectory(dir=pred_dir) as tmp:
+                staged = Path(tmp) / "predictions.jsonl"
+                with staged.open("w", encoding="utf-8") as fh:
+                    for record in predictions:
+                        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+                staged.replace(pred_dir / f"{run_name}.test.jsonl")
         scores, prefix = (test, "test") if test else (val, "val")
         print(f"[{run_name}] {prefix} F1={scores[f'{prefix}_f1']:.4f}  "
               f"P={scores[f'{prefix}_precision']:.4f}  R={scores[f'{prefix}_recall']:.4f}  "
