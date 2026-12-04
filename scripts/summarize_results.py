@@ -4,6 +4,7 @@
     python scripts/summarize_results.py --strategy full
     python scripts/summarize_results.py --strategy both
     python scripts/summarize_results.py --strategy lora
+    python scripts/summarize_results.py --strategy partial   # one row per (model, k, fraction)
 """
 import argparse
 import json
@@ -15,6 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent
 TITLES = {
     "classifier_only": "Classifier-only results (frozen encoder, linear head)",
     "full": "Full fine-tuning results",
+    "partial": "Partial fine-tuning results (top-k encoder layers + head)",
     "lora": "LoRA results (rank 8, alpha 16, query and value)",
 }
 
@@ -63,6 +65,8 @@ def summarize(strategy, res=None):
     else:
         records = (json.loads(path.read_text()) for path in sorted(res.glob("*.json")))
         appendix = []
+    if strategy == "partial":
+        return summarize_partial(list(records), res)
     runs = defaultdict(list)  # (model, fraction) -> [result, ...]
     for r in records:
         runs[(r["model"], r["fraction"])].append(r)
@@ -114,6 +118,71 @@ def summarize(strategy, res=None):
     lines.extend(appendix)
     out = res / "summary.md"
     out.write_text("\n".join(lines) + "\n")
+    print("\n".join(lines))
+
+
+def summarize_partial(records, res):
+    """Like summarize(), but runs are grouped by (model, unfreeze_layers, fraction)."""
+    runs = defaultdict(list)
+    for r in records:
+        runs[(r["model"], r["unfreeze_layers"], r["fraction"])].append(r)
+    if not runs:
+        raise SystemExit(f"no results in {res}")
+    ks = sorted({k for _, k, _ in runs})
+    fracs = sorted({f for _, _, f in runs})
+    lines = [
+        f"# {TITLES['partial']}",
+        "",
+        "Test-set span-level scores ×100, mean ± std over seeds 42/43/44. k = number of top "
+        "encoder layers trained (embeddings and lower layers frozen). LR picked per model on "
+        "dev F1 (see `lr_sweep/`).",
+        "",
+        "| Model | k | Train % | Sents | Seeds | F1 | P | R | Skill F1 | Knowledge F1 | Trainable % "
+        "| Epochs | Train time (s) |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+    ]
+    for model in ("bert", "jobbert"):
+        for k in ks:
+            for frac in fracs:
+                rs = runs.get((model, k, frac), [])
+                if not rs:
+                    continue
+                t = [r["test"] for r in rs]
+                lines.append(
+                    f"| {model} | {k} | {int(frac * 100)} | {rs[0]['train_sentences']} | {len(rs)} "
+                    f"| {ms([x['f1'] for x in t])} | {ms([x['precision'] for x in t])} "
+                    f"| {ms([x['recall'] for x in t])} | {ms([x['skill_f1'] for x in t])} "
+                    f"| {ms([x['knowledge_f1'] for x in t])} | {rs[0]['trainable_pct']:.2f} "
+                    f"| {st.mean(r['epochs_run'] for r in rs):.1f} "
+                    f"| {st.mean(r['train_time_sec'] for r in rs):.0f} |"
+                )
+
+    lines += ["", "## JobBERT − BERT (test F1 ×100)", "",
+              "| k | " + " | ".join(f"{int(f * 100)}%" for f in fracs) + " |",
+              "|---|" + "---|" * len(fracs)]
+    for k in ks:
+        cells = []
+        for frac in fracs:
+            b, j = runs.get(("bert", k, frac)), runs.get(("jobbert", k, frac))
+            if b and j:
+                d = st.mean(r["test"]["f1"] for r in j) - st.mean(r["test"]["f1"] for r in b)
+                cells.append(f"{d * 100:+.1f}")
+            else:
+                cells.append("–")
+        lines.append(f"| {k} | " + " | ".join(cells) + " |")
+
+    lrs = sorted({(r["model"], r["lr"]) for rs in runs.values() for r in rs})
+    lines += [
+        "",
+        "Trainable parameters per k: "
+        + ", ".join(f"k={k}: {next(rs[0] for (m, kk, _), rs in runs.items() if kk == k)['trainable_params']:,}"
+                    for k in ks)
+        + f" of {next(iter(runs.values()))[0]['total_params']:,}. LR: "
+        + ", ".join(f"{m}={lr:g}" for m, lr in lrs)
+        + ". Devices: " + ", ".join(sorted({r["device"] for rs in runs.values() for r in rs})) + ".",
+    ]
+    out = res / "summary.md"
+    out.write_text("\n".join(lines) + "\n", encoding="utf-8")
     print("\n".join(lines))
 
 

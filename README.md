@@ -1,7 +1,7 @@
 # Skill extraction on SkillSpan
 
 BERT (`bert-base-cased`) and JobBERT (`jjzha/jobbert-base-cased`) share a token-classification
-pipeline at 10/25/50/100% of the training data. The implemented strategies are classifier-only, full fine-tuning, and LoRA.
+pipeline at 10/25/50/100% of the training data. The implemented strategies are classifier-only, partial fine-tuning, full fine-tuning, and LoRA.
 
 ## Setup
 
@@ -22,6 +22,7 @@ source .venv/bin/activate
 | `scripts/make_subsets.py` | Regenerate `data/subsets.json` and print data stats |
 | `scripts/run_classifier_only.sh` | LR sweep + full grid |
 | `scripts/run_full.sh` | Full fine-tuning LR sweep and grid |
+| `scripts/run_partial.sh` | Partial fine-tuning LR sweep, automatic LR selection, k × fraction × seed grid, and summary (resumable) |
 | `scripts/run_lora.py` | LoRA learning-rate selection, formal grid, and rank/module ablations |
 | `scripts/slurm_lora.sh` | Run one LoRA configuration per GPU with Slurm arrays |
 
@@ -71,6 +72,29 @@ The [run environment](results/lora/provenance/environment.json) records package 
 dataset and model revisions, and input checksums. To use the Purdue V100 build in a fresh
 checkout, run `UV_CONSTRAINT=results/lora/provenance/constraints.txt UV_TORCH_BACKEND=cu126 ./setup.sh`.
 
+### Running partial fine-tuning
+
+Partial fine-tuning freezes the embeddings and the lower encoder layers and trains the top
+k layers and the classification head (`--strategy partial --unfreeze_layers K`). One command
+runs every stage in order:
+
+```bash
+scripts/run_partial.sh all
+```
+
+1. Learning-rate sweep with k=4, 100% data and seed 42 over 1e-5, 3e-5, 1e-4 and 3e-4, written
+   to `results/partial/lr_sweep/`.
+2. For each model, selection of the rate with the highest `val.f1`.
+3. Grid of k ∈ {2, 4, 8} × 4 training fractions × 3 seeds × 2 models (72 runs) in `results/partial/`.
+   Seed-42 runs also save word-level test predictions to `results/partial/predictions/`, which is
+   not committed.
+4. `python scripts/summarize_results.py --strategy partial`.
+
+Completed runs are skipped, so the same command can be resubmitted as chained Slurm jobs and
+continues where the previous job stopped. The stages also run separately as `sweep`, `select`
+(print the selected rates) and `grid` (`LR_BERT` and `LR_JOBBERT` override the sweep's choice).
+Set `KS`, `SWEEP_K`, `CKPT_DIR` or `PYTHON` to change the defaults.
+
 ## Classifier-only results
 
 Test-set span F1 ×100, mean ± std over seeds 42/43/44. Encoder frozen; only the linear head
@@ -116,6 +140,40 @@ were `1e-5` for BERT and `1e-4` for JobBERT. [Sweep results](results/full/lr_swe
 [Full results table](results/full/summary.md) · [Per-run results](results/full/)
 
 Regenerate the table with `python scripts/summarize_results.py --strategy full`.
+
+## Partial fine-tuning results
+
+Test-set span F1 ×100, mean ± sample standard deviation over seeds 42, 43, and 44.
+The embeddings and lower layers are frozen; the top k of 12 encoder layers and the linear head are
+trained. The k=4, full-data, seed-42 validation sweep selected a learning rate of `1e-4` for both
+BERT (dev F1 51.7) and JobBERT (55.3). [Sweep results](results/partial/lr_sweep/)
+
+| k | Trainable params | Train data | BERT | JobBERT | JobBERT − BERT |
+|---|---|---|---|---|---|
+| 2 | 14,179,589 (13.2%) | 10% (481 sents) | 32.2 ± 1.7 | 38.8 ± 2.9 | +6.7 |
+| | | 25% (1,201) | 39.7 ± 1.4 | 44.2 ± 1.9 | +4.5 |
+| | | 50% (2,400) | 44.1 ± 0.7 | 48.9 ± 1.4 | +4.8 |
+| | | 100% (4,800) | 48.1 ± 0.8 | 52.8 ± 0.7 | +4.7 |
+| 4 | 28,355,333 (26.3%) | 10% (481 sents) | 37.8 ± 0.4 | 42.5 ± 1.1 | +4.7 |
+| | | 25% (1,201) | 44.9 ± 2.0 | 50.3 ± 0.6 | +5.3 |
+| | | 50% (2,400) | 50.2 ± 1.2 | 53.0 ± 1.7 | +2.8 |
+| | | 100% (4,800) | 52.8 ± 0.4 | 56.3 ± 1.2 | +3.4 |
+| 8 | 56,706,821 (52.6%) | 10% (481 sents) | 41.8 ± 0.6 | 45.6 ± 3.1 | +3.8 |
+| | | 25% (1,201) | 46.7 ± 1.8 | 51.5 ± 1.5 | +4.7 |
+| | | 50% (2,400) | 51.5 ± 1.5 | 56.2 ± 2.1 | +4.7 |
+| | | 100% (4,800) | 55.5 ± 1.5 | 58.2 ± 1.5 | +2.7 |
+
+- F1 rose with k for both models at every training fraction.
+- JobBERT had higher mean F1 at all 12 settings, by 2.7 to 6.7 points. The largest gap was with
+  two trainable layers and 481 training sentences.
+- With 8 trainable layers and all training data, JobBERT scored 58.2, compared with 58.0 for full
+  fine-tuning. BERT with k=8 scored 55.5, compared with 53.8 for full fine-tuning; the two strategies used different learning rates
+  (`1e-4` and `1e-5`), so this comparison is not controlled for learning rate.
+- Runs used a Tesla V100-PCIE-16GB. Each took 1–9 minutes and stopped early after 8–28 epochs (cap 30).
+
+[Full results table](results/partial/summary.md) · [Per-run results](results/partial/)
+
+Regenerate the table with `python scripts/summarize_results.py --strategy partial`.
 
 ## LoRA results
 
